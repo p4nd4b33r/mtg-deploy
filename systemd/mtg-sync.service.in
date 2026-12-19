@@ -1,0 +1,25 @@
+[Unit]
+Description=MTG Catalogue — Sync-Server (FastAPI/uvicorn, Port 3003)
+Documentation=https://github.com/p4nd4b33r/mtg-deploy
+After=network.online.target postgresql.service mtg-catalogue.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@SRC_DIR@
+EnvironmentFile=-@ETC_DIR@/app.env
+Environment=PYTHONPATH=@SRC_DIR@
+Environment=PATH=@VENV_DIR@/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=MTG_BIND_ADDRESS=@BIND_ADDRESS@
+Environment=MTG_SYNC_PORT=@SYNC_PORT@
+# D1/D1c: nur diesen IPs wird X-Forwarded-For geglaubt.
+ExecStart=@VENV_DIR@/bin/uvicorn app.sync_main:app --host @BIND_ADDRESS@ --port @SYNC_PORT@ --workers 1 --forwarded-allow-ips @TRUSTED_PROXY_IPS@ --log-level info --access-log
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

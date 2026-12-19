@@ -1,0 +1,13 @@
+[Unit]
+Description=MTG Catalogue — Web-UI-Build-Timer
+Documentation=https://github.com/p4nd4b33r/mtg-deploy
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+Unit=mtg-webui-build.service
+
+[Install]
+WantedBy=timers.target

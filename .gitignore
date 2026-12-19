@@ -1,0 +1,28 @@
+# Secrets und lokale Konfiguration — NIE committen
+config.env
+.env
+*.token
+*.password
+*.secret
+master.token
+db.password
+sync.password
+jwt.secret
+
+# Vom Installationsskript erzeugt
+server/
+client/
+!docker/Dockerfile
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node
+node_modules/
+
+# Editor/OS
+.DS_Store
+*.swp

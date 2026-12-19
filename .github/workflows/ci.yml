@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    name: Selbsttest (ohne Root)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntaxprüfung aller Shell-Skripte
+        run: |
+          set -e
+          find . -type f -name '*.sh' -not -path './.git/*' -print0 \
+            | xargs -0 -n1 bash -n
+          echo "bash -n: alle Skripte ok"
+
+      - name: Selbsttest
+        run: ./tests/selftest.sh
+
+      - name: Secret-Scan (Trivy fs)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          scanners: secret,misconfig
+          exit-code: '1'

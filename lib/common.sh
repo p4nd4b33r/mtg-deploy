@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# MTG-Catalogue Deployment — GEMEINSAMER KERN (lib/common.sh)
+#
+# Diese Datei enthält die gesamte Fachlogik, die NATIV und DOCKER-COMPOSE
+# gleichermaßen brauchen:
+#   * Konfiguration laden (config.env)
+#   * Passwörter/Token erzeugen (openssl, NIE fest verdrahtet)
+#   * Env-Datei für die Dienste schreiben (0600)
+#   * systemd-Units rendern (Platzhalter -> echte Pfade/Ports)
+#   * Migration (alembic upgrade head)
+#   * Health-Check auf BEIDE Ports (3002 Katalog + 3003 Sync)
+#   * Master-Token: einmalig erzeugen, einmalig ausgeben, später entziehen
+#
+# Der Unterschied zwischen nativ und Docker ist NUR die Start-Mechanik
+# (lib/native.sh vs. lib/docker.sh) — die Logik hier ist identisch.
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+# ---------------------------------------------------------------- Logging
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RED='\033[0;31m'; C_GRN='\033[0;32m'; C_YEL='\033[1;33m'; C_BLU='\033[0;34m'; C_NC='\033[0m'
+else
+  C_RED=''; C_GRN=''; C_YEL=''; C_BLU=''; C_NC=''
+fi
+
+log()  { printf "${C_BLU}[mtg-deploy]${C_NC} %s\n" "$*"; }
+ok()   { printf "${C_GRN}[  ok  ]${C_NC} %s\n" "$*"; }
+warn() { printf "${C_YEL}[ warn ]${C_NC} %s\n" "$*" >&2; }
+err()  { printf "${C_RED}[error ]${C_NC} %s\n" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------- Pfade
+# Alle Pfade sind überschreibbar, damit die Pflege reproduzierbar bleibt
+# und der Selbsttest ohne Root in ein temporäres Verzeichnis laufen kann.
+: "${MTG_INSTALL_ROOT:=/opt/mtg-catalogue}"
+: "${MTG_ETC_DIR:=/etc/mtg-catalogue}"
+: "${MTG_LOG_DIR:=/var/log/mtg-catalogue}"
+: "${MTG_BACKUP_DIR:=/var/backups/mtg-catalogue}"
+: "${MTG_STATE_DIR:=/var/lib/mtg-catalogue}"
+
+# Quell-/Zielpfade innerhalb des Install-Roots
+: "${MTG_SRC_DIR:=${MTG_INSTALL_ROOT}/app/src}"          # Server-Code (app/, alembic/)
+: "${MTG_CLIENT_DIR:=${MTG_INSTALL_ROOT}/app/client}"   # Web-UI dist/
+: "${MTG_VENV_DIR:=${MTG_INSTALL_ROOT}/venv}"
+: "${MTG_REPO_DIR:=${MTG_INSTALL_ROOT}/repo}"            # git-Checkout
+
+# ---------------------------------------------------------------- Config laden
+# Lädt KEY=VALUE-Zeilen. Variablen, die schon in der Umgebung gesetzt sind,
+# gewinnen NICHT automatisch — die Config-Datei ist die Wahrheit, außer der
+# Aufrufer setzt MTG_CONFIG_STRICT_OVERRIDE=1.
+load_config() {
+  local file="$1"
+  [ -f "$file" ] || die "Config-Datei nicht gefunden: $file"
+  # Nur sichere Schlüssel/Werte zulassen (KEY=VALUE, kein Shell-Code).
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*) continue ;;
+      export\ *) line="${line#export }" ;;
+    esac
+    case "$line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    # Quotes entfernen
+    value="${value%\"}"; value="${value#\"}"
+    value="${value%\'}"; value="${value#\'}"
+    case "$key" in
+      [A-Za-z_][A-Za-z0-9_]*) ;;
+      *) warn "Config-Schlüssel ignoriert (ungültig): $key"; continue ;;
+    esac
+    case "$value" in
+      *'$('*|*'`'*|*';'*|*'&'*|*'|'*|*'<'*|*'>'*)
+        warn "Config-Wert für $key ignoriert (unsicheres Zeichen)"; continue ;;
+    esac
+    printf -v "$key" '%s' "$value"
+    export "$key"
+  done <"$file"
+  ok "Config geladen: $file"
+}
+
+# ---------------------------------------------------------------- Secrets
+# Erzeugt ein zufälliges Secret. Nutzt openssl, fallback auf /dev/urandom.
+# Es gibt KEIN Default-Passwort im Repo — jedes Secret wird zur Laufzeit
+# erzeugt und nur einmal ausgegeben.
+gen_secret() {
+  local len="${1:-32}"
+  if have openssl; then
+    openssl rand -base64 "$len" | tr -d '\n/+=' | cut -c1-"$len"
+  else
+    LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$len"
+  fi
+}
+
+# URL-kodiertes Passwort (für DSN) — Sonderzeichen werden escaped.
+urlencode() {
+  local s="$1" out="" c i
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:i:1}"
+    case "$c" in
+      [a-zA-Z0-9.~_-]) out+="$c" ;;
+      *) out+="$(printf '%%%02X' "'$c")" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# ---------------------------------------------------------------- Dateien
+# Schreibt eine Datei atomar (tmp + mv) und setzt die Rechte.
+write_file() {
+  local path="$1" mode="$2" content="$3"
+  mkdir -p "$(dirname "$path")"
+  local tmp="${path}.tmp.$$"
+  printf '%s\n' "$content" >"$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$path"
+}
+
+# Ersetzt Platzhalter in einer Template-Datei.
+render_template() {
+  local src="$1" dst="$2"
+  shift 2
+  local content
+  content="$(cat "$src")"
+  local pair key value
+  for pair in "$@"; do
+    key="${pair%%=*}"
+    value="${pair#*=}"
+    content="${content//@${key}@/${value}}"
+  done
+  printf '%s\n' "$content"
+}
+
+# ---------------------------------------------------------------- Postgres
+# Legt Rolle + Datenbank an, wenn sie fehlen (idempotent).
+# Das Passwort wird nur erzeugt, wenn die Rolle noch nicht existiert —
+# ein zweiter Lauf ändert das Passwort NICHT.
+ensure_postgres_role() {
+  local db_user="$1" db_name="$2" db_password="$3"
+  local psql_su=(sudo -u postgres psql -v ON_ERROR_STOP=1 -tAc)
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    ok "[dry-run] Postgres-Rolle/Datenbank geprüft: $db_user / $db_name"
+    return 0
+  fi
+  local exists
+  exists="$("${psql_su[@]}" "SELECT 1 FROM pg_roles WHERE rolname='${db_user}'" 2>/dev/null || true)"
+  if [ "$exists" != "1" ]; then
+    "${psql_su[@]}" "CREATE ROLE ${db_user} LOGIN PASSWORD '${db_password}'" >/dev/null
+    ok "Postgres-Rolle angelegt: $db_user"
+  else
+    ok "Postgres-Rolle existiert bereits: $db_user (Passwort unverändert)"
+  fi
+  exists="$("${psql_su[@]}" "SELECT 1 FROM pg_database WHERE datname='${db_name}'" 2>/dev/null || true)"
+  if [ "$exists" != "1" ]; then
+    "${psql_su[@]}" "CREATE DATABASE ${db_name} OWNER ${db_user}" >/dev/null
+    ok "Postgres-Datenbank angelegt: $db_name"
+  else
+    ok "Postgres-Datenbank existiert bereits: $db_name"
+  fi
+}
+
+# ---------------------------------------------------------------- Env-Datei
+# Schreibt die Dienst-Environment (DB-DSN, Master-Token-Pfad, Proxy-Hebel).
+# Rechte 0600 — enthält das DB-Passwort.
+write_app_env() {
+  local path="$1"
+  local db_url="${2:-}"
+  local content
+  content="$(cat <<EOF
+# MTG-Catalogue — Dienst-Environment (0600, wird von systemd gelesen)
+# Erzeugt von install.sh. Enthält das DB-Passwort — niemals ins Repo.
+DATABASE_URL=${db_url}
+MTG_DATABASE_URL=${db_url}
+MTG_BIND_ADDRESS=${MTG_BIND_ADDRESS}
+MTG_CATALOGUE_PORT=${MTG_CATALOGUE_PORT}
+MTG_SYNC_PORT=${MTG_SYNC_PORT}
+MTG_TRUSTED_PROXY_IPS=${MTG_TRUSTED_PROXY_IPS}
+MTG_SYNC_USERNAME=${MTG_SYNC_USERNAME}
+MTG_SYNC_PASSWORD=${MTG_SYNC_PASSWORD}
+MTG_MASTER_TOKEN_FILE=${MTG_MASTER_TOKEN_FILE}
+MTG_LOG_LEVEL=${MTG_LOG_LEVEL:-INFO}
+EOF
+)"
+  write_file "$path" 0600 "$content"
+  ok "Dienst-Environment geschrieben: $path (0600)"
+}
+
+# ---------------------------------------------------------------- Master-Token
+# D3: Beim ERSTEN Lauf wird ein Master-Token erzeugt und EINMALIG ausgegeben
+# (wie ein Setup-Code). Ein zweiter Lauf gibt NICHTS erneut aus — der Token
+# wird nicht neu erzeugt, solange die Token-Datei existiert.
+ensure_master_token() {
+  local token_file="$1"
+  if [ -s "$token_file" ]; then
+    ok "Master-Token existiert bereits — wird NICHT erneut ausgegeben"
+    return 0
+  fi
+  local token
+  token="$(gen_secret 40)"
+  write_file "$token_file" 0600 "$token"
+  ok "Master-Token erzeugt: $token_file"
+  if [ "${MTG_SANDBOX:-0}" = "1" ]; then
+    # Im Sandbox-Lauf wird der Wert nicht ausgegeben (Wegwerf-Secret),
+    # die Datei existiert aber — damit ist die Idempotenz prüfbar.
+    ok "[sandbox] Master-Token nicht ausgegeben (Wegwerf-Wert)"
+    return 0
+  fi
+  printf '\n'
+  printf '================================================================\n'
+  printf '  MASTER-TOKEN (einmalig — bitte jetzt sichern):\n\n'
+  printf '    %s\n\n' "$token"
+  printf '  Damit wird der erste Admin angelegt (Passwort setzen).\n'
+  printf '  Nach der Admin-Einrichtung wird das Token ENTBOGEN\n'
+  printf '  (scripts/mtg-admin-init.sh). Danach läuft alles über den\n'
+  printf '  Admin-Login.\n'
+  printf '================================================================\n\n'
+}
+
+# Token entziehen (wird nach erfolgreicher Admin-Einrichtung gerufen).
+revoke_master_token() {
+  local token_file="$1"
+  [ -e "$token_file" ] || return 0
+  rm -f "$token_file"
+  ok "Master-Token entzogen (Datei entfernt): $token_file"
+}
+
+# ---------------------------------------------------------------- Migration
+# Führt die Alembic-Migrationen aus. Identisch für nativ und Docker.
+run_migrations() {
+  local alembic_bin="$1" work_dir="$2"
+  if [ ! -x "$alembic_bin" ]; then
+    warn "alembic nicht gefunden ($alembic_bin) — Migration übersprungen"
+    return 0
+  fi
+  if [ ! -f "${work_dir}/alembic.ini" ]; then
+    warn "alembic.ini fehlt in ${work_dir} — Migration übersprungen"
+    return 0
+  fi
+  log "Migration: alembic upgrade head (in ${work_dir})"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    ok "[dry-run] Migration übersprungen"
+    return 0
+  fi
+  ( cd "$work_dir" && "$alembic_bin" upgrade head )
+  ok "Migration erfolgreich"
+}
+
+# ---------------------------------------------------------------- Health-Check
+# Prüft BEIDE Ports. Erfolg nur, wenn Katalog (3002) UND Sync (3003) antworten.
+health_check() {
+  local url="$1" tries="${2:-15}" delay="${3:-2}" label="${4:-}"
+  local i
+  for (( i=1; i<=tries; i++ )); do
+    if curl -sf --max-time 5 "$url" >/dev/null 2>&1; then
+      ok "Health-Check OK: $url ${label:+[$label]}"
+      return 0
+    fi
+    sleep "$delay"
+  done
+  err "Health-Check FEHLGESCHLAGEN: $url ${label:+[$label]}"
+  return 1
+}
+
+# Health-Check über BEIDE Ports — das Gate für "Deploy erfolgreich".
+health_check_both() {
+  local tries="${1:-15}" delay="${2:-2}"
+  local base_catalogue="${3:-http://127.0.0.1:${MTG_CATALOGUE_PORT}}"
+  local base_sync="${4:-http://127.0.0.1:${MTG_SYNC_PORT}}"
+  local ok_all=0
+  health_check "${base_catalogue}${MTG_HEALTH_PATH_CATALOGUE:-/api/health}" "$tries" "$delay" "Katalog" || ok_all=1
+  health_check "${base_sync}${MTG_HEALTH_PATH_SYNC:-/api/sync/health}" "$tries" "$delay" "Sync" || ok_all=1
+  return "$ok_all"
+}
+
+# ---------------------------------------------------------------- DB-Backup
+# pg_dump in eine datierte Datei. Wird von update.sh vor der Migration genutzt.
+db_backup() {
+  local dest="$1"
+  mkdir -p "$(dirname "$dest")"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    ok "[dry-run] DB-Backup übersprungen: $dest"
+    return 0
+  fi
+  if ! have pg_dump; then
+    warn "pg_dump nicht gefunden — kein DB-Backup"
+    return 1
+  fi
+  local dsn="${DATABASE_URL:-}"
+  if [ -z "$dsn" ]; then
+    warn "DATABASE_URL leer — kein DB-Backup"
+    return 1
+  fi
+  # DSN ist eine SQLAlchemy-URL (postgresql+asyncpg://) → für pg_dump normalisieren.
+  local pg_dsn="${dsn/postgresql+asyncpg:/postgresql:}"
+  if PGPASSWORD="${MTG_DB_PASSWORD:-}" pg_dump "$pg_dsn" >"$dest" 2>/tmp/mtg-deploy-pgdump.err; then
+    if [ -s "$dest" ]; then
+      ok "DB-Backup: $dest ($(wc -c <"$dest") B)"
+      return 0
+    fi
+    err "DB-Backup leer — Backup verworfen"
+    rm -f "$dest"
+    return 1
+  fi
+  err "pg_dump fehlgeschlagen: $(cat /tmp/mtg-deploy-pgdump.err 2>/dev/null | head -3)"
+  rm -f "$dest"
+  return 1
+}

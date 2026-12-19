@@ -1,0 +1,123 @@
+# ---------------------------------------------------------------------------
+# MTG-Catalogue — Docker-Compose-Variante
+#
+# D5: BEIDES. Nativ ist der Default, Compose die Alternative.
+# Der Kern ist derselbe: gleiche Config-Datei, gleiche Migrationslogik
+# (lib/common.sh: run_migrations), gleicher Health-Check auf beide Ports.
+# Nur die Start-Mechanik unterscheidet sich.
+# ---------------------------------------------------------------------------
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${MTG_DB_NAME}
+      POSTGRES_USER: ${MTG_DB_USER}
+      POSTGRES_PASSWORD: ${MTG_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MTG_DB_USER} -d ${MTG_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Einmal-Container: führt die Alembic-Migration aus und beendet sich.
+  # Dieselbe Migrationslogik wie nativ (alembic upgrade head).
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    profiles: ["tools"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${MTG_DB_USER}:${MTG_DB_PASSWORD}@db:5432/${MTG_DB_NAME}
+      MTG_DATABASE_URL: postgresql+asyncpg://${MTG_DB_USER}:${MTG_DB_PASSWORD}@db:5432/${MTG_DB_NAME}
+      PYTHONPATH: /srv/src
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+
+  catalogue:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${MTG_DB_USER}:${MTG_DB_PASSWORD}@db:5432/${MTG_DB_NAME}
+      MTG_DATABASE_URL: postgresql+asyncpg://${MTG_DB_USER}:${MTG_DB_PASSWORD}@db:5432/${MTG_DB_NAME}
+      MTG_BIND_ADDRESS: 0.0.0.0
+      MTG_CATALOGUE_PORT: 3002
+      MTG_SYNC_PORT: 3003
+      MTG_TRUSTED_PROXY_IPS: ${MTG_TRUSTED_PROXY_IPS}
+      MTG_SYNC_USERNAME: ${MTG_SYNC_USERNAME}
+      MTG_SYNC_PASSWORD: ${MTG_SYNC_PASSWORD}
+      MTG_SYNC_JWT_SECRET: ${MTG_SYNC_JWT_SECRET}
+      MTG_SYNC_TOKEN_TTL_SECONDS: ${MTG_SYNC_TOKEN_TTL_SECONDS}
+      MTG_LOG_LEVEL: ${MTG_LOG_LEVEL}
+    command:
+      - gunicorn
+      - app.main:app
+      - -k
+      - uvicorn.workers.UvicornWorker
+      - --workers
+      - "2"
+      - --bind
+      - 0.0.0.0:3002
+      - --forwarded-allow-ips
+      - ${MTG_TRUSTED_PROXY_IPS}
+      - --access-logfile
+      - "-"
+    ports:
+      - "${MTG_COMPOSE_BIND}:${MTG_CATALOGUE_PORT}:3002"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3002/api/health',timeout=5).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  sync:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${MTG_DB_USER}:${MTG_DB_PASSWORD}@db:5432/${MTG_DB_NAME}
+      MTG_DATABASE_URL: postgresql+asyncpg://${MTG_DB_USER}:${MTG_DB_PASSWORD}@db:5432/${MTG_DB_NAME}
+      MTG_BIND_ADDRESS: 0.0.0.0
+      MTG_SYNC_PORT: 3003
+      MTG_TRUSTED_PROXY_IPS: ${MTG_TRUSTED_PROXY_IPS}
+      MTG_SYNC_USERNAME: ${MTG_SYNC_USERNAME}
+      MTG_SYNC_PASSWORD: ${MTG_SYNC_PASSWORD}
+      MTG_SYNC_JWT_SECRET: ${MTG_SYNC_JWT_SECRET}
+      MTG_SYNC_TOKEN_TTL_SECONDS: ${MTG_SYNC_TOKEN_TTL_SECONDS}
+      MTG_LOG_LEVEL: ${MTG_LOG_LEVEL}
+    command:
+      - uvicorn
+      - app.sync_main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "3003"
+      - --workers
+      - "1"
+      - --forwarded-allow-ips
+      - ${MTG_TRUSTED_PROXY_IPS}
+    ports:
+      - "${MTG_COMPOSE_BIND}:${MTG_SYNC_PORT}:3003"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3003/api/sync/health',timeout=5).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  pgdata:

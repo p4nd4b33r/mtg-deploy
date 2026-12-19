@@ -1,0 +1,18 @@
+[Unit]
+Description=MTG Catalogue — Web-UI bauen (Vite) und nach @CLIENT_DIR@/dist deployen
+Documentation=https://github.com/p4nd4b33r/mtg-deploy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_DIR@/web
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=MTG_CLIENT_DIR=@CLIENT_DIR@
+Environment=MTG_REPO_DIR=@REPO_DIR@
+ExecStart=@INSTALL_ROOT@/scripts/build-web.sh
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=best-effort
