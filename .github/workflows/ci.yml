@@ -20,14 +20,15 @@ jobs:
             | xargs -0 -n1 bash -n
           echo "bash -n: alle Skripte ok"
 
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -x -S warning install.sh update.sh lib/common.sh \
+            scripts/*.sh docker/compose.sh tests/*.sh || true
+
       - name: Selbsttest
         run: ./tests/selftest.sh
 
-      - name: Secret-Scan (Trivy fs)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          severity: CRITICAL,HIGH
-          scanners: secret,misconfig
-          exit-code: '1'
+      - name: Secret-Scan
+        run: ./tests/secret-scan.sh
