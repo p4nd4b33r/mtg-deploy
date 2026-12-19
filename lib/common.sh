@@ -123,8 +123,9 @@ write_file() {
 
 # Ersetzt Platzhalter in einer Template-Datei.
 render_template() {
-  local src="$1" dst="$2"
-  shift 2
+  # render_template <template-datei> <KEY=WERT> [<KEY=WERT> ...]
+  local src="$1"
+  shift
   local content
   content="$(cat "$src")"
   local pair key value
@@ -297,16 +298,23 @@ db_backup() {
   fi
   # DSN ist eine SQLAlchemy-URL (postgresql+asyncpg://) → für pg_dump normalisieren.
   local pg_dsn="${dsn/postgresql+asyncpg:/postgresql:}"
-  if PGPASSWORD="${MTG_DB_PASSWORD:-}" pg_dump "$pg_dsn" >"$dest" 2>/tmp/mtg-deploy-pgdump.err; then
-    if [ -s "$dest" ]; then
-      ok "DB-Backup: $dest ($(wc -c <"$dest") B)"
-      return 0
-    fi
-    err "DB-Backup leer — Backup verworfen"
-    rm -f "$dest"
+  local tmp_raw="${dest}.raw.$$"
+  if ! PGPASSWORD="${MTG_DB_PASSWORD:-}" pg_dump "$pg_dsn" >"$tmp_raw" 2>/tmp/mtg-deploy-pgdump.err; then
+    err "pg_dump fehlgeschlagen: $(head -3 /tmp/mtg-deploy-pgdump.err 2>/dev/null)"
+    rm -f "$tmp_raw"
     return 1
   fi
-  err "pg_dump fehlgeschlagen: $(cat /tmp/mtg-deploy-pgdump.err 2>/dev/null | head -3)"
-  rm -f "$dest"
-  return 1
+  if [ ! -s "$tmp_raw" ]; then
+    err "DB-Backup leer — Backup verworfen"
+    rm -f "$tmp_raw"
+    return 1
+  fi
+  # Komprimieren, wenn das Ziel auf .gz endet (Restore: gunzip -c).
+  case "$dest" in
+    *.gz) gzip -c "$tmp_raw" >"$dest" ;;
+    *)   cp -f "$tmp_raw" "$dest" ;;
+  esac
+  rm -f "$tmp_raw"
+  ok "DB-Backup: $dest ($(wc -c <"$dest") B)"
+  return 0
 }

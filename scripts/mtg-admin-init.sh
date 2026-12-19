@@ -17,30 +17,52 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/common.sh
 . "$SCRIPT_DIR/../lib/common.sh"
 
-: "${MTG_ETC_DIR:=/etc/mtg-catalogue}"
-CONFIG_FILE="$MTG_ETC_DIR/config.env"
-[ -f "$CONFIG_FILE" ] && load_config "$CONFIG_FILE"
-
-: "${MTG_SYNC_USERNAME:=admin}"
-: "${MTG_MASTER_TOKEN_FILE:=${MTG_ETC_DIR}/master.token}"
-: "${MTG_CATALOGUE_PORT:=3002}"
-: "${MTG_BIND_ADDRESS:=127.0.0.1}"
-: "${MTG_HEALTH_PATH_CATALOGUE:=/api/health}"
-
 TOKEN=""
 PASSWORD=""
+SANDBOX=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --master-token) TOKEN="${2:-}"; shift 2 ;;
     --password) PASSWORD="${2:-}"; shift 2 ;;
     --username) MTG_SYNC_USERNAME="${2:-}"; shift 2 ;;
+    --sandbox) SANDBOX="${2:-}"; shift 2 ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) die "Unbekannte Option: $1" ;;
   esac
 done
 
+# Sandbox-Modus: alle Pfade unter <dir> (fuer den Selbsttest ohne Root).
+if [ -n "$SANDBOX" ]; then
+  export MTG_SANDBOX=1
+  MTG_ETC_DIR="$SANDBOX/etc/mtg-catalogue"
+  MTG_MASTER_TOKEN_FILE="$MTG_ETC_DIR/master.token"
+  export MTG_ETC_DIR MTG_MASTER_TOKEN_FILE
+fi
+
+: "${MTG_ETC_DIR:=/etc/mtg-catalogue}"
+CONFIG_FILE="$MTG_ETC_DIR/config.env"
+[ -f "$CONFIG_FILE" ] && load_config "$CONFIG_FILE"
+
+# Nach dem Laden der Config den Sandbox-Pfad erneut setzen: die Config
+# nennt absolute Pfade (/etc/mtg-catalogue), im Sandbox-Lauf sollen sie
+# unter dem Sandbox-Root liegen.
+if [ -n "$SANDBOX" ]; then
+  MTG_ETC_DIR="$SANDBOX/etc/mtg-catalogue"
+  MTG_MASTER_TOKEN_FILE="$MTG_ETC_DIR/master.token"
+  export MTG_ETC_DIR MTG_MASTER_TOKEN_FILE
+fi
+
+: "${MTG_SYNC_USERNAME:=admin}"
+: "${MTG_CATALOGUE_PORT:=3002}"
+: "${MTG_BIND_ADDRESS:=127.0.0.1}"
+: "${MTG_HEALTH_PATH_CATALOGUE:=/api/health}"
+
 [ -n "$TOKEN" ] || die "--master-token <TOKEN> fehlt"
-[ "$(id -u)" = "0" ] || die "braucht Root (sudo)"
+# Root ist Pflicht (systemctl restart, Dateien unter /etc). Für Testläufe
+# kann der Check mit MTG_SKIP_ROOT_CHECK=1 ausgeschaltet werden.
+if [ "$(id -u)" != "0" ] && [ "${MTG_SKIP_ROOT_CHECK:-0}" != "1" ]; then
+  die "braucht Root (sudo)"
+fi
 [ -s "$MTG_MASTER_TOKEN_FILE" ] || die "kein Master-Token vorhanden ($MTG_MASTER_TOKEN_FILE) — wurde er schon entzogen?"
 
 STORED_TOKEN="$(cat "$MTG_MASTER_TOKEN_FILE")"
@@ -79,10 +101,16 @@ ok "Admin-Credentials gesetzt: Benutzer=$MTG_SYNC_USERNAME"
 write_file "$MTG_ETC_DIR/sync.password" 0600 "$PASSWORD"
 
 # Dienst neu starten, damit die neuen Credentials greifen.
-systemctl restart mtg-catalogue.service mtg-sync.service || warn "Neustart fehlgeschlagen"
+if [ "${MTG_SANDBOX:-0}" = "1" ]; then
+  ok "[sandbox] kein systemctl-Neustart"
+else
+  systemctl restart mtg-catalogue.service mtg-sync.service || warn "Neustart fehlgeschlagen"
+fi
 
 # Health-Check als Bestätigung.
-if ! health_check "http://${MTG_BIND_ADDRESS}:${MTG_CATALOGUE_PORT}${MTG_HEALTH_PATH_CATALOGUE}" 15 2 "Katalog"; then
+if [ "${MTG_SANDBOX:-0}" = "1" ]; then
+  ok "[sandbox] Health-Check übersprungen"
+elif ! health_check "http://${MTG_BIND_ADDRESS}:${MTG_CATALOGUE_PORT}${MTG_HEALTH_PATH_CATALOGUE}" 15 2 "Katalog"; then
   die "Backend antwortet nicht — Admin-Einrichtung abgebrochen (Token bleibt gültig)"
 fi
 

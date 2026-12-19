@@ -227,23 +227,38 @@ Ein Restore überschreibt den aktuellen Datenbestand — vorher sichern.
 ## Selbsttest
 
 ```bash
-./tests/selftest.sh
+./tests/selftest.sh      # 77 Checks, ohne Root, ohne echte Installation
+./tests/secret-scan.sh   # Secret-Scan des Repos, ohne externe Tools
 ```
 
-Läuft **ohne Root** und **ohne echte Installation**. Geprüft werden:
+`tests/selftest.sh` prüft:
 
 1. Syntax aller Shell-Skripte (`bash -n`)
-2. Idempotenz: `install.sh --sandbox` zweimal → kein Schaden, Token bleibt
-   unverändert, keine erneute Token-Ausgabe
-3. Keine fest verdrahteten Secrets im Repo (Grep über alle versionierten Datei)
-4. Reihenfolge der Schritte (Migration vor Unit-Start, Health-Check danach;
+2. Idempotenz: `install.sh --sandbox` zweimal → kein Schaden; die Hashes von
+   Master-Token, DB-Passwort, Sync-Passwort und JWT-Secret sind **identisch**;
+   der Master-Token wird **nicht** erneut ausgegeben
+3. Master-Token-Flow: falscher Token wird abgelehnt, richtiger Token legt den
+   Admin an, Token wird danach **entzogen**, und der entzogene Token wird
+   erneut abgelehnt
+4. Keine fest verdrahteten Secrets im Repo (Grep über alle versionierten Datei)
+5. Reihenfolge der Schritte (Migration vor Unit-Start, Health-Check danach;
    Backup → Migration → Neustart → Health-Check → Rollback in `update.sh`)
-5. Health-Check auf **beide** Ports (3002 + 3003)
-6. Trusted-Proxy-Option vorhanden und Bind auf `127.0.0.1`
-7. Compose nutzt denselben Kern (Migration + beide Health-Checks)
-8. Master-Token-Entzug, Katalog-Update, Admin-Init vorhanden
+6. Health-Check auf **beide** Ports (3002 + 3003)
+7. Trusted-Proxy-Option vorhanden und Bind auf `127.0.0.1`
+8. Compose nutzt denselben Kern (Migration + beide Health-Checks)
+9. Keine unaufgelösten `@PLATZHALTER@` in den erzeugten Units
+10. Master-Token-Entzug, Katalog-Update, Admin-Init vorhanden
 
 Exit-Code `0` = grün, `1` = rot.
+
+### Sandbox-Modus
+
+`install.sh --sandbox <dir>` legt alle Artefakte (Config, Env-Dateien, Units,
+Deploy-Skripte) unter `<dir>` an, ohne Pakete, Postgres oder systemd zu
+berühren. Damit lässt sich der Installationspfad ohne Root durchspielen.
+
+`update.sh` und `scripts/mtg-admin-init.sh` akzeptieren für Testläufe
+`MTG_SKIP_ROOT_CHECK=1` (nur mit Stub-Pfaden für `systemctl` sinnvoll).
 
 ---
 
@@ -261,18 +276,37 @@ docker/compose.sh       Compose-Steuerung (nutzt lib/common.sh)
 scripts/mtg-admin-init.sh    Admin anlegen mit Master-Token, danach Token entziehen
 scripts/update-catalogue.sh  Katalog + Legalities aktualisieren
 scripts/build-web.sh          Web-UI bauen und deployen
-tests/selftest.sh       Selbsttest (ohne Root)
+tests/selftest.sh       Selbsttest (ohne Root, 77 Checks)
+tests/secret-scan.sh    Secret-Scan des Repos (ohne externe Tools)
 ```
 
 ---
 
 ## Bekannte Grenzen
 
-* Eine echte Installation wurde in der Entwicklungsumgebung **nicht**
-  durchgeführt (kein Root, kein systemd-Container). Verifiziert sind
-  `bash -n` auf allen Skripten, der Selbsttest und ein Sandbox-Lauf bis
-  „Konfiguration und Units erzeugt".
+* Eine **echte** Installation (apt-get, Postgres-Rolle, systemd-Start,
+  Alembic gegen eine echte DB, npm-Build) wurde in der Entwicklungsumgebung
+  **nicht** durchgeführt: dort gibt es kein Root, kein systemd und kein
+  Docker. Verifiziert sind:
+  * `bash -n` auf allen Skripten (lokal + CI)
+  * Selbsttest mit 77 Checks (lokal + CI)
+  * Sandbox-Lauf von `install.sh` bis „Config, Env-Dateien und Units erzeugt",
+    inklusive zweitem Lauf (Idempotenz per SHA256-Vergleich)
+  * `update.sh` vollständig durchlaufen (Backup → Code → Migration → Restart →
+    Health-Check auf **beide** Ports → Erfolg) mit gestubbtem `systemctl`
+    und lokalen HTTP-Servern auf 3002/3003; der Rollback-Pfad wurde
+    ebenfalls durchlaufen (Health-Check-Ausfall → Rollback + DB-Restore)
+  * Master-Token-Flow vollständig (falscher Token abgelehnt, Admin angelegt,
+    Token entzogen, entzogener Token abgelehnt)
+  * Secret-Scan und CI-Lauf auf GitHub Actions (grün)
+  * **Nicht** verifiziert: `apt-get`-Installation, `CREATE ROLE`/`CREATE
+    DATABASE` gegen echtes Postgres, `alembic upgrade head` gegen eine echte
+    DB, `npm ci && npm run build`, `docker compose build/up` (kein Docker
+    verfügbar), `systemctl`-Start der Units.
 * `MTG_REPO_REF` muss im Quell-Repo existieren; das Skript prüft das nicht
   vorab, sondern bricht mit klarer Meldung ab.
 * Der Katalog-Import lädt ~30 MB von Scryfall und dauert je nach Anbindung
   einige Minuten.
+* Der Sync-Server hat keine Benutzer-Tabelle (Service-Account-Login). Der
+  „erste Admin“ ist deshalb der Service-Account `MTG_SYNC_USERNAME`; das
+  Master-Token schützt genau diese Einrichtung.

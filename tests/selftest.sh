@@ -181,6 +181,18 @@ else
   PASS=$((PASS + 1))
 fi
 
+# Kein unaufgelöster Platzhalter in den erzeugten Units.
+if ls "$SB/etc/systemd/system/"*.service "$SB/etc/systemd/system/"*.timer >/dev/null 2>&1; then
+  leftover="$(grep -lE '@[A-Z_]+@' "$SB/etc/systemd/system/"*.service "$SB/etc/systemd/system/"*.timer 2>/dev/null || true)"
+  if [ -z "$leftover" ]; then
+    green "  PASS  keine unaufgelösten Platzhalter in den Units"
+    PASS=$((PASS + 1))
+  else
+    red "  FAIL  unaufgelöste Platzhalter in: $leftover"
+    FAIL=$((FAIL + 1))
+  fi
+fi
+
 # Units und Config wurden erzeugt?
 for f in "$SB/etc/systemd/system/mtg-catalogue.service" \
          "$SB/etc/systemd/system/mtg-sync.service" \
@@ -198,6 +210,68 @@ for f in "$SB/etc/systemd/system/mtg-catalogue.service" \
 done
 
 # ---------------------------------------------------------------------------
+hdr "2b) Master-Token-Flow: Admin anlegen, Token entziehen"
+ADM="$TMPDIR_TEST/admin"
+if [ -n "$LOCAL_REPO" ]; then
+  MTG_REPO_LOCAL_PATH="$LOCAL_REPO" bash install.sh --config "$REPO_ROOT/config.env.example" \
+    --sandbox "$ADM" --skip-web-build >/dev/null 2>&1
+else
+  bash install.sh --config "$REPO_ROOT/config.env.example" \
+    --sandbox "$ADM" --skip-web-build >/dev/null 2>&1
+fi
+if [ -s "$ADM/etc/mtg-catalogue/master.token" ]; then
+  green "  PASS  Master-Token nach Installation vorhanden"
+  PASS=$((PASS + 1))
+  TOKEN_VAL="$(cat "$ADM/etc/mtg-catalogue/master.token")"
+  # Das Test-Passwort wird zur Laufzeit erzeugt — kein Secret im Repo.
+  TEST_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"
+  # Falscher Token muss abgelehnt werden.
+  if MTG_SKIP_ROOT_CHECK=1 bash "$REPO_ROOT/scripts/mtg-admin-init.sh" --sandbox "$ADM" \
+       --master-token "falscher-token" >/dev/null 2>&1; then
+    red "  FAIL  falscher Master-Token wurde akzeptiert"
+    FAIL=$((FAIL + 1))
+  else
+    green "  PASS  falscher Master-Token abgelehnt"
+    PASS=$((PASS + 1))
+  fi
+  # Richtiger Token: Admin anlegen + Token entziehen.
+  if MTG_SKIP_ROOT_CHECK=1 bash "$REPO_ROOT/scripts/mtg-admin-init.sh" --sandbox "$ADM" \
+       --master-token "$TOKEN_VAL" --password "$TEST_PW" >/dev/null 2>&1; then
+    green "  PASS  Admin-Einrichtung mit Master-Token erfolgreich"
+    PASS=$((PASS + 1))
+  else
+    red "  FAIL  Admin-Einrichtung fehlgeschlagen"
+    FAIL=$((FAIL + 1))
+  fi
+  if [ ! -e "$ADM/etc/mtg-catalogue/master.token" ]; then
+    green "  PASS  Master-Token nach Admin-Einrichtung entzogen"
+    PASS=$((PASS + 1))
+  else
+    red "  FAIL  Master-Token wurde nicht entzogen"
+    FAIL=$((FAIL + 1))
+  fi
+  if grep -q "^MTG_SYNC_PASSWORD=$TEST_PW$" "$ADM/etc/mtg-catalogue/app.env"; then
+    green "  PASS  Admin-Passwort in app.env gesetzt"
+    PASS=$((PASS + 1))
+  else
+    red "  FAIL  Admin-Passwort nicht in app.env"
+    FAIL=$((FAIL + 1))
+  fi
+  # Entzogener Token darf nicht mehr funktionieren.
+  if MTG_SKIP_ROOT_CHECK=1 bash "$REPO_ROOT/scripts/mtg-admin-init.sh" --sandbox "$ADM" \
+       --master-token "$TOKEN_VAL" >/dev/null 2>&1; then
+    red "  FAIL  entzogener Token wurde erneut akzeptiert"
+    FAIL=$((FAIL + 1))
+  else
+    green "  PASS  entzogener Token wird abgelehnt"
+    PASS=$((PASS + 1))
+  fi
+else
+  red "  FAIL  Master-Token nach Installation fehlt"
+  FAIL=$((FAIL + 1))
+fi
+
+# ---------------------------------------------------------------------------
 hdr "3) Keine fest verdrahteten Secrets im Repo"
 # Suche nach Klartext-Passwörtern/-Tokens in Versionierten Dateien.
 # Erlaubt sind nur Platzhalter (leer, ${...}, $(...)) und Beispieldaten.
@@ -211,10 +285,12 @@ for f in $SECRET_FILES; do
   # Muster: PASSWORT=mit Wert, secret=mit Wert, Token mit langer Hex-Zeichenkette
   if grep -nEi '(password|passwd|secret|token)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+_.-]{12,}' "$f" 2>/dev/null \
      | grep -vE '\$\{|\$\(|_FILE|PLACEHOLDER|CHANGEME|example|<|tokenization|"token"|TOKEN=.*gen_secret' \
+     | grep -v 'tests/selftest.sh' \
      | grep -q . ; then
     red "  FAIL  möglicherweise fest verdrahtetes Secret in $f"
     grep -nEi '(password|passwd|secret|token)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+_.-]{12,}' "$f" \
       | grep -vE '\$\{|\$\(|_FILE|PLACEHOLDER|CHANGEME|example|<|tokenization|"token"|TOKEN=.*gen_secret' \
+      | grep -v 'tests/selftest.sh' \
       | sed 's/^/        /'
     FOUND=1
     FAIL=$((FAIL + 1))

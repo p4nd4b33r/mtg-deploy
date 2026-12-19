@@ -54,6 +54,7 @@ done
 # ------------------------------------------------------------------ Sandbox
 if [ -n "$SANDBOX" ]; then
   export MTG_SANDBOX=1
+  export MTG_SANDBOX_ROOT="$SANDBOX"
   MTG_INSTALL_ROOT="$SANDBOX/opt/mtg-catalogue"
   MTG_ETC_DIR="$SANDBOX/etc/mtg-catalogue"
   MTG_LOG_DIR="$SANDBOX/var/log/mtg-catalogue"
@@ -70,7 +71,8 @@ if [ -n "$SANDBOX" ]; then
   SKIP_IMPORT=1
   SKIP_WEB="${SKIP_WEB:-0}"
   export MTG_INSTALL_ROOT MTG_ETC_DIR MTG_LOG_DIR MTG_BACKUP_DIR MTG_STATE_DIR \
-         MTG_SRC_DIR MTG_CLIENT_DIR MTG_VENV_DIR MTG_REPO_DIR MTG_MASTER_TOKEN_FILE
+         MTG_SRC_DIR MTG_CLIENT_DIR MTG_VENV_DIR MTG_REPO_DIR MTG_MASTER_TOKEN_FILE \
+         MTG_SANDBOX_ROOT
   log "SANDBOX-Modus: alle Pfade unter $SANDBOX (keine Systemänderungen)"
 fi
 

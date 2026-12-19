@@ -77,7 +77,10 @@ exec >>"$LOG_FILE" 2>&1
 log "=== Update-Start $(date -Is) ==="
 log "Config: $CONFIG_FILE | Ref: $MTG_REPO_REF | Env: $MTG_ENVIRONMENT"
 
-if [ "$(id -u)" != "0" ]; then
+# Root ist Pflicht (systemd, pg_dump auf /var/backups). Der Check lässt
+# sich für Testläufe ausschalten — dann MUSS ein eigenes Passwort-Setup
+# und ein Stub-Pfad gesetzt sein.
+if [ "$(id -u)" != "0" ] && [ "${MTG_SKIP_ROOT_CHECK:-0}" != "1" ]; then
   die "Update braucht Root (sudo)"
 fi
 
@@ -110,6 +113,7 @@ if [ -z "$MTG_DB_PASSWORD" ] && [ -s "$DB_PASSWORD_FILE" ]; then
   MTG_DB_PASSWORD="$(cat "$DB_PASSWORD_FILE")"
 fi
 DB_URL="postgresql+asyncpg://${MTG_DB_USER}:$(urlencode "${MTG_DB_PASSWORD:-}")@${MTG_DB_HOST}:${MTG_DB_PORT}/${MTG_DB_NAME}"
+export DATABASE_URL="$DB_URL"
 BACKUP_FILE="$MTG_BACKUP_DIR/pre-update-$(date +%Y%m%d-%H%M%S).sql.gz"
 log "1) DB-Backup -> $BACKUP_FILE"
 if db_backup "$BACKUP_FILE"; then
@@ -150,7 +154,10 @@ rollback_code() {
 log "2) Code holen ($MTG_REPO_URL @ $MTG_REPO_REF)"
 if [ -n "$MTG_REPO_LOCAL_PATH" ]; then
   mkdir -p "$MTG_REPO_DIR"
-  cp -a "$MTG_REPO_LOCAL_PATH/." "$MTG_REPO_DIR/"
+  # tar statt cp -a: schreibgeschützte .git-Objekte im Quell-Repo dürfen
+  # den Deploy nicht abbrechen.
+  ( cd "$MTG_REPO_LOCAL_PATH" && tar -cf - --exclude=__pycache__ . ) \
+    | ( cd "$MTG_REPO_DIR" && tar -xf - )
   log "lokaler Pfad kopiert: $MTG_REPO_LOCAL_PATH"
 else
   [ -d "$MTG_REPO_DIR/.git" ] || git clone --quiet "$MTG_REPO_URL" "$MTG_REPO_DIR"
