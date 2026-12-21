@@ -18,8 +18,16 @@
 #   --skip-import      Katalog-Import nicht ausführen
 #   --skip-health      Health-Check nicht ausführen
 #   --force-units      Units/Env-Dateien neu schreiben (Secrets bleiben!)
+#   --owner-slug <s>   Owner/Tenant des ersten Owners (Default: default,
+#                      bzw. MTG_OWNER_SLUG; ^[a-z0-9][a-z0-9_-]{1,31}$)
+#   --owner-display-name <n>  Anzeigename des Owners (Default: Default,
+#                      bzw. MTG_OWNER_DISPLAY_NAME)
 #   --sandbox <dir>    Testmodus: alle Pfade unter <dir>, keine Root-Rechte,
 #                      keine Pakete/Postgres/systemd. Für den Selbsttest.
+#
+# Owner (Tenant): ohne Flag/Env und ohne Terminal wird 'default'/'Default'
+# benutzt; mit Terminal fragt das Skript interaktiv. Beide Werte landen vor
+# der Migration in app.env — die Migration legt den ersten Owner daraus an.
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -35,6 +43,8 @@ SKIP_IMPORT=0
 SKIP_HEALTH=0
 FORCE_UNITS=0
 SANDBOX=""
+OWNER_SLUG_FLAG=""
+OWNER_DISPLAY_FLAG=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -45,11 +55,18 @@ while [ $# -gt 0 ]; do
     --skip-import) SKIP_IMPORT=1; shift ;;
     --skip-health) SKIP_HEALTH=1; shift ;;
     --force-units) FORCE_UNITS=1; shift ;;
+    --owner-slug) OWNER_SLUG_FLAG="${2:-}"; shift 2 ;;
+    --owner-display-name) OWNER_DISPLAY_FLAG="${2:-}"; shift 2 ;;
     --sandbox) SANDBOX="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) die "Unbekannte Option: $1" ;;
   esac
 done
+
+# Owner aus der Umgebung merken: load_config() würde die (leeren) Werte aus
+# config.env darüber schreiben. Reihenfolge: Flag > Env > Config > app.env.
+OWNER_SLUG_ENV="${MTG_OWNER_SLUG:-}"
+OWNER_DISPLAY_ENV="${MTG_OWNER_DISPLAY_NAME:-}"
 
 # ------------------------------------------------------------------ Sandbox
 if [ -n "$SANDBOX" ]; then
@@ -140,6 +157,19 @@ fi
 if [ "${MTG_SANDBOX:-0}" != "1" ] && [ "$(id -u)" != "0" ]; then
   die "Dieses Skript braucht Root (sudo). Für den Selbsttest: --sandbox <dir>"
 fi
+
+# ------------------------------------------------------------------ Owner
+# Owner/Tenant: Flag gewinnt vor Env, dann Config, dann fragt das Skript
+# (nur mit Terminal), dann gilt ein bereits gesetzter Wert aus app.env,
+# sonst default/Default. Die Werte stehen damit VOR der Migration (Schritt 6)
+# und vor dem ersten Dienststart in app.env.
+if [ -n "$OWNER_SLUG_ENV" ]; then MTG_OWNER_SLUG="$OWNER_SLUG_ENV"; fi
+if [ -n "$OWNER_DISPLAY_ENV" ]; then MTG_OWNER_DISPLAY_NAME="$OWNER_DISPLAY_ENV"; fi
+if [ -n "$OWNER_SLUG_FLAG" ]; then MTG_OWNER_SLUG="$OWNER_SLUG_FLAG"; fi
+if [ -n "$OWNER_DISPLAY_FLAG" ]; then MTG_OWNER_DISPLAY_NAME="$OWNER_DISPLAY_FLAG"; fi
+prompt_owner "$MTG_ETC_DIR/app.env"
+resolve_owner "$MTG_ETC_DIR/app.env"
+log "Owner (Tenant): ${MTG_OWNER_SLUG} — Anzeigename: ${MTG_OWNER_DISPLAY_NAME}"
 
 # ------------------------------------------------------------------ Verzeichnisse
 log "Schritt 0: Verzeichnisse anlegen"
@@ -438,6 +468,10 @@ cat <<EOF
     ${MTG_MASTER_TOKEN_FILE}
     -> Admin anlegen:  ${MTG_INSTALL_ROOT}/scripts/mtg-admin-init.sh --master-token <TOKEN>
     -> danach wird das Token entzogen.
+
+  Owner (Tenant):  ${MTG_OWNER_SLUG} (Anzeigename: ${MTG_OWNER_DISPLAY_NAME})
+    -> steht in ${MTG_ETC_DIR}/app.env; der erste Owner wurde von der
+       Migration daraus angelegt.
 
   Update:          ${MTG_INSTALL_ROOT}/update.sh
   Katalog-Update:  ${MTG_INSTALL_ROOT}/scripts/update-catalogue.sh

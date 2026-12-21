@@ -165,6 +165,130 @@ ensure_postgres_role() {
   fi
 }
 
+# ---------------------------------------------------------------- Owner
+# Owner/Tenant-Modell: Der ERSTE Owner wird beim Installieren festgelegt.
+# Der Server liest dazu aus app.env:
+#   MTG_OWNER_SLUG          technischer Name, ^[a-z0-9][a-z0-9_-]{1,31}$
+#   MTG_OWNER_DISPLAY_NAME  Anzeigename (z. B. "Beer")
+# Die Alembic-Migration legt den ersten Owner aus GENAU DIESEN Werten an —
+# sie müssen deshalb VOR dem ersten Dienststart in app.env stehen.
+OWNER_SLUG_PATTERN='^[a-z0-9][a-z0-9_-]{1,31}$'
+
+owner_slug_valid() {
+  local slug="${1:-}"
+  [ -n "$slug" ] || return 1
+  printf '%s' "$slug" | grep -qE "$OWNER_SLUG_PATTERN"
+}
+
+validate_owner_slug() {
+  local slug="${1:-}"
+  if ! owner_slug_valid "$slug"; then
+    err "Owner-Slug ungültig: '${slug}'"
+    err "Erlaubt: ${OWNER_SLUG_PATTERN} — 2 bis 32 Zeichen, nur Kleinbuchstaben,"
+    err "Ziffern, '_' und '-', erstes Zeichen Buchstabe oder Ziffer (z. B. 'beer')."
+    die "abgebrochen — Slug mit --owner-slug <slug> oder MTG_OWNER_SLUG setzen"
+  fi
+  return 0
+}
+
+validate_owner_display_name() {
+  local name="${1:-}"
+  if [ -z "$name" ]; then
+    die "Owner-Anzeigename darf nicht leer sein"
+  fi
+  if [ "${#name}" -gt 64 ]; then
+    die "Owner-Anzeigename zu lang (max. 64 Zeichen): $name"
+  fi
+  # app.env ist KEY=VALUE ohne Quoting: Zeichen, die das Format brechen oder
+  # in der Shell etwas bedeuten würden, sind hier nicht erlaubt.
+  if printf '%s' "$name" | grep -q '["'\''`$;&|<>=]'; then
+    die "Owner-Anzeigename enthält unerlaubte Zeichen (\" ' \` \$ ; & | < > =): $name"
+  fi
+  return 0
+}
+
+# Liest einen Wert aus einer bestehenden app.env (leer, wenn Datei/Key fehlt).
+env_file_value() {
+  local file="${1:-}" key="${2:-}"
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  sed -n "s/^${key}=//p" "$file" | tail -1
+}
+
+# Interaktive Abfrage von Slug und Anzeigename. Fragt nur, was noch nicht
+# vorgegeben ist (Flag/Env), und nur wenn ein Terminal da ist — im
+# Sandbox-Lauf und in CI wird nicht gefragt. MTG_OWNER_PROMPT=1 erzwingt die
+# Abfrage (Test), MTG_OWNER_PROMPT=0 schaltet sie ab.
+prompt_owner() {
+  local app_env="${1:-}"
+  local mode="${MTG_OWNER_PROMPT:-auto}"
+  if [ "$mode" = "0" ]; then
+    return 0
+  fi
+  if [ "$mode" != "1" ]; then
+    if [ ! -t 0 ] || [ "${MTG_SANDBOX:-0}" = "1" ]; then
+      return 0
+    fi
+  fi
+
+  local answer="" slug_default="" disp_default=""
+  if [ -z "${MTG_OWNER_SLUG:-}" ]; then
+    slug_default="$(env_file_value "$app_env" MTG_OWNER_SLUG)"
+    slug_default="${slug_default:-default}"
+    printf '%s\n' "---- Owner (Tenant) ----" >&2
+    printf '%s\n' "Technischer Name des ersten Owners. Erlaubt: ${OWNER_SLUG_PATTERN}" >&2
+    printf '%s\n' "(2-32 Zeichen: Kleinbuchstaben, Ziffern, '_' und '-', z. B. 'beer')." >&2
+    printf 'Owner-Slug [%s]: ' "$slug_default" >&2
+    IFS= read -r answer || true
+    MTG_OWNER_SLUG="${answer:-$slug_default}"
+  fi
+  if [ -z "${MTG_OWNER_DISPLAY_NAME:-}" ]; then
+    disp_default="$(env_file_value "$app_env" MTG_OWNER_DISPLAY_NAME)"
+    if [ -z "$disp_default" ]; then
+      if [ "$MTG_OWNER_SLUG" = "default" ]; then
+        disp_default="Default"
+      else
+        disp_default="$MTG_OWNER_SLUG"
+      fi
+    fi
+    printf 'Owner-Anzeigename [%s]: ' "$disp_default" >&2
+    IFS= read -r answer || true
+    MTG_OWNER_DISPLAY_NAME="${answer:-$disp_default}"
+  fi
+  return 0
+}
+
+# Setzt Defaults und validiert. Vorhandene Werte aus app.env werden
+# übernommen, damit ein zweiter Lauf ohne Flags einen bereits gesetzten
+# Owner-Namen NICHT auf 'default' zurücksetzt (idempotent).
+resolve_owner() {
+  local app_env="${1:-}" existing=""
+  if [ -z "${MTG_OWNER_SLUG:-}" ]; then
+    existing="$(env_file_value "$app_env" MTG_OWNER_SLUG)"
+    if [ -n "$existing" ]; then
+      MTG_OWNER_SLUG="$existing"
+      ok "Owner-Slug aus $app_env übernommen (idempotent): $MTG_OWNER_SLUG"
+    fi
+  fi
+  if [ -z "${MTG_OWNER_DISPLAY_NAME:-}" ]; then
+    existing="$(env_file_value "$app_env" MTG_OWNER_DISPLAY_NAME)"
+    if [ -n "$existing" ]; then
+      MTG_OWNER_DISPLAY_NAME="$existing"
+    fi
+  fi
+  : "${MTG_OWNER_SLUG:=default}"
+  validate_owner_slug "$MTG_OWNER_SLUG"
+  if [ -z "${MTG_OWNER_DISPLAY_NAME:-}" ]; then
+    if [ "$MTG_OWNER_SLUG" = "default" ]; then
+      MTG_OWNER_DISPLAY_NAME="Default"
+    else
+      MTG_OWNER_DISPLAY_NAME="$MTG_OWNER_SLUG"
+    fi
+  fi
+  validate_owner_display_name "$MTG_OWNER_DISPLAY_NAME"
+  export MTG_OWNER_SLUG MTG_OWNER_DISPLAY_NAME
+  return 0
+}
+
 # ---------------------------------------------------------------- Env-Datei
 # Schreibt die Dienst-Environment (DB-DSN, Master-Token-Pfad, Proxy-Hebel).
 # Rechte 0600 — enthält das DB-Passwort.
@@ -183,6 +307,9 @@ MTG_SYNC_PORT=${MTG_SYNC_PORT}
 MTG_TRUSTED_PROXY_IPS=${MTG_TRUSTED_PROXY_IPS}
 MTG_SYNC_USERNAME=${MTG_SYNC_USERNAME}
 MTG_SYNC_PASSWORD=${MTG_SYNC_PASSWORD}
+# Owner/Tenant: die Alembic-Migration legt den ersten Owner daraus an.
+MTG_OWNER_SLUG=${MTG_OWNER_SLUG:-default}
+MTG_OWNER_DISPLAY_NAME=${MTG_OWNER_DISPLAY_NAME:-Default}
 MTG_MASTER_TOKEN_FILE=${MTG_MASTER_TOKEN_FILE}
 MTG_LOG_LEVEL=${MTG_LOG_LEVEL:-INFO}
 EOF
