@@ -64,6 +64,38 @@ sudo /opt/mtg-catalogue/scripts/mtg-admin-init.sh --master-token <TOKEN>
 Danach wird der Master-Token **entzogen** (Datei gelöscht). Ab jetzt läuft
 alles über den Admin-Login.
 
+### 3b. Owner (Tenant) festlegen
+
+Der Datenbestand gehört einem **Owner** (Tenant). Der erste Owner wird
+beim Installieren festgelegt — der Name ist **nicht** hartcodiert:
+
+| Variable | Bedeutung | Format | Fallback |
+|---|---|---|---|
+| `MTG_OWNER_SLUG` | technischer Name des Owners | `^[a-z0-9][a-z0-9_-]{1,31}$` (2–32 Zeichen: Kleinbuchstaben, Ziffern, `_`, `-`), z. B. `beer` | `default` |
+| `MTG_OWNER_DISPLAY_NAME` | Anzeigename, z. B. `Beer` | freier Text, max. 64 Zeichen; keine `"`, `'`, Backtick, `$`, `;`, `&`, `\|`, `<`, `>`, `=` | `Default`, bei eigenem Slug der Slug selbst |
+
+Wege, den Owner zu setzen (in dieser Reihenfolge gilt):
+
+1. Flag: `./install.sh --config ./config.env --owner-slug beer --owner-display-name Beer`
+2. Env: `MTG_OWNER_SLUG=beer MTG_OWNER_DISPLAY_NAME=Beer ./install.sh --config ./config.env`
+3. `config.env` (`MTG_OWNER_SLUG=` / `MTG_OWNER_DISPLAY_NAME=`)
+4. interaktive Abfrage, wenn ein Terminal da ist und nichts vorgegeben wurde
+5. bereits gesetzter Wert in `/etc/mtg-catalogue/app.env` (bleibt erhalten)
+6. sonst `default` / `Default`
+
+Ein **ungültiger Slug bricht die Installation mit Fehlermeldung ab.**
+
+Die Werte landen in `/etc/mtg-catalogue/app.env` — und zwar **bevor**
+migriert und der Dienst zum ersten Mal gestartet wird: die
+Alembic-Migration legt den ersten Owner aus genau diesen zwei Werten an.
+Deshalb gilt: **Slug vor dem ersten Start festlegen.** Ein späterer Lauf
+ohne Flags überschreibt einen bestehenden Owner nicht (idempotent).
+
+`scripts/mtg-admin-init.sh` kennt dieselben Flags/Env (`--owner-slug`,
+`--owner-display-name`) und hält die Werte in `app.env` aktuell — genannt
+werden sie auch in der Abschlussausgabe. Ein bereits angelegter Owner wird
+dabei nicht umbenannt; der Slug ist sein Schlüssel.
+
 ### 4. Docker Compose (Alternative)
 
 ```bash
@@ -92,7 +124,8 @@ Health-Check auf beide Ports.
 5. **Konfiguration**: kopiert die Config nach
    `/etc/mtg-catalogue/config.env` (0600) und erzeugt die Dienst-Environment
    `/etc/mtg-catalogue/app.env` (0600) mit DB-DSN, Sync-Credentials,
-   JWT-Secret und Proxy-Hebeln.
+   Owner (`MTG_OWNER_SLUG` / `MTG_OWNER_DISPLAY_NAME`), JWT-Secret und
+   Proxy-Hebeln.
 6. **Migration**: `alembic upgrade head` (hartes Fehlschlagen, kein
    `|| true`).
 7. **systemd-Units**: `mtg-catalogue.service` (3002, gunicorn),

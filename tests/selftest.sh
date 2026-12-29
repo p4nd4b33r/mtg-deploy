@@ -272,6 +272,178 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+hdr "2c) Owner (Tenant) bei der Installation"
+# Der erste Owner wird beim Installieren festgelegt und in app.env geschrieben
+# (vor der Migration). Erlaubt: --owner-slug/--owner-display-name, MTG_OWNER_*.
+OWN_SB="$TMPDIR_TEST/owner-flags"
+OWN_LOG="$TMPDIR_TEST/owner-flags.log"
+OWN_LOG2="$TMPDIR_TEST/owner-flags2.log"
+OWN_LOG3="$TMPDIR_TEST/owner-flags3.log"
+
+run_owner_install() {
+  # run_owner_install <logdatei> <sandbox> [zusätzliche Argumente ...]
+  local logf="$1" sb="$2"
+  shift 2
+  local args=(--config "$REPO_ROOT/config.env.example" --sandbox "$sb" --skip-web-build "$@")
+  if [ -n "$LOCAL_REPO" ]; then
+    MTG_REPO_LOCAL_PATH="$LOCAL_REPO" bash install.sh "${args[@]}" >"$logf" 2>&1
+  else
+    bash install.sh "${args[@]}" >"$logf" 2>&1
+  fi
+}
+
+# a) Installer mit --owner-slug beer --owner-display-name Beer
+run_owner_install "$OWN_LOG" "$OWN_SB" --owner-slug beer --owner-display-name Beer
+if [ "$?" -eq 0 ]; then
+  green "  PASS  Installer mit --owner-slug/--owner-display-name exit 0"
+  PASS=$((PASS + 1))
+else
+  red "  FAIL  Installer mit Owner-Flags fehlgeschlagen"
+  sed -n '1,30p' "$OWN_LOG" | sed 's/^/        /'
+  FAIL=$((FAIL + 1))
+fi
+check_contains "app.env: MTG_OWNER_SLUG=beer (aus Flag)" \
+  "$OWN_SB/etc/mtg-catalogue/app.env" '^MTG_OWNER_SLUG=beer$'
+check_contains "app.env: MTG_OWNER_DISPLAY_NAME=Beer (aus Flag)" \
+  "$OWN_SB/etc/mtg-catalogue/app.env" '^MTG_OWNER_DISPLAY_NAME=Beer$'
+check_contains "Owner wird im Installations-Log genannt" "$OWN_LOG" 'Owner \(Tenant\): beer'
+
+# b) Zweiter Lauf mit denselben Flags: keine doppelten Zeilen, Wert bleibt.
+run_owner_install "$OWN_LOG2" "$OWN_SB" --owner-slug beer --owner-display-name Beer
+if [ "$?" -eq 0 ] \
+   && [ "$(grep -c '^MTG_OWNER_SLUG=' "$OWN_SB/etc/mtg-catalogue/app.env")" = "1" ] \
+   && [ "$(grep -c '^MTG_OWNER_DISPLAY_NAME=' "$OWN_SB/etc/mtg-catalogue/app.env")" = "1" ]; then
+  green "  PASS  zweiter Lauf: Owner-Zeilen genau einmal in app.env (idempotent)"
+  PASS=$((PASS + 1))
+else
+  red "  FAIL  Owner-Zeilen nach zweitem Lauf doppelt/verloren"
+  FAIL=$((FAIL + 1))
+fi
+
+# c) Dritter Lauf OHNE Flags: bestehender Owner bleibt erhalten (kein Reset
+#    auf 'default').
+run_owner_install "$OWN_LOG3" "$OWN_SB"
+check_contains "Lauf ohne Flags erhält MTG_OWNER_SLUG=beer" \
+  "$OWN_SB/etc/mtg-catalogue/app.env" '^MTG_OWNER_SLUG=beer$'
+check_contains "Lauf ohne Flags erhält MTG_OWNER_DISPLAY_NAME=Beer" \
+  "$OWN_SB/etc/mtg-catalogue/app.env" '^MTG_OWNER_DISPLAY_NAME=Beer$'
+
+# d) Ohne jede Angabe: Fallback default/Default.
+OWN_DEF="$TMPDIR_TEST/owner-default"
+run_owner_install "$TMPDIR_TEST/owner-default.log" "$OWN_DEF"
+check_contains "Default ohne Angabe: MTG_OWNER_SLUG=default" \
+  "$OWN_DEF/etc/mtg-catalogue/app.env" '^MTG_OWNER_SLUG=default$'
+check_contains "Default ohne Angabe: MTG_OWNER_DISPLAY_NAME=Default" \
+  "$OWN_DEF/etc/mtg-catalogue/app.env" '^MTG_OWNER_DISPLAY_NAME=Default$'
+
+# e) Env-Variante (nicht-interaktiv ohne Flag).
+OWN_ENV="$TMPDIR_TEST/owner-env"
+MTG_OWNER_SLUG=anna MTG_OWNER_DISPLAY_NAME=Anna \
+  run_owner_install "$TMPDIR_TEST/owner-env.log" "$OWN_ENV"
+check_contains "Env-Variante: MTG_OWNER_SLUG=anna" \
+  "$OWN_ENV/etc/mtg-catalogue/app.env" '^MTG_OWNER_SLUG=anna$'
+check_contains "Env-Variante: MTG_OWNER_DISPLAY_NAME=Anna" \
+  "$OWN_ENV/etc/mtg-catalogue/app.env" '^MTG_OWNER_DISPLAY_NAME=Anna$'
+
+# f) Interaktive Abfrage (per Pipe eingespeist, MTG_OWNER_PROMPT=1 erzwingt sie).
+OWN_TTY="$TMPDIR_TEST/owner-prompt"
+printf 'beer\nBeer\n' | MTG_OWNER_PROMPT=1 \
+  run_owner_install "$TMPDIR_TEST/owner-prompt.log" "$OWN_TTY"
+check_contains "interaktive Abfrage: MTG_OWNER_SLUG=beer" \
+  "$OWN_TTY/etc/mtg-catalogue/app.env" '^MTG_OWNER_SLUG=beer$'
+check_contains "interaktive Abfrage: MTG_OWNER_DISPLAY_NAME=Beer" \
+  "$OWN_TTY/etc/mtg-catalogue/app.env" '^MTG_OWNER_DISPLAY_NAME=Beer$'
+check_contains "interaktive Abfrage: Hinweis auf erlaubtes Format" \
+  "$TMPDIR_TEST/owner-prompt.log" 'a-z0-9.*\[a-z0-9_-\]\{1,31\}'
+
+# g) Ungültige Slugs: Abbruch mit klarer Fehlermeldung, keine app.env.
+for bad in "Beer" "b" "b!er" "be er"; do
+  BAD_SB="$TMPDIR_TEST/owner-bad-$(printf '%s' "$bad" | tr -c 'a-zA-Z0-9' '_')"
+  BAD_LOG="$BAD_SB.log"
+  if run_owner_install "$BAD_LOG" "$BAD_SB" --owner-slug "$bad"; then
+    red "  FAIL  ungültiger Slug '$bad' wurde akzeptiert"
+    FAIL=$((FAIL + 1))
+  elif ! grep -q 'Owner-Slug ungültig' "$BAD_LOG"; then
+    red "  FAIL  slug '$bad' abgebrochen, aber ohne Fehlermeldung"
+    FAIL=$((FAIL + 1))
+  elif [ -f "$BAD_SB/etc/mtg-catalogue/app.env" ]; then
+    red "  FAIL  app.env trotz ungültigem Slug geschrieben ('$bad')"
+    FAIL=$((FAIL + 1))
+  else
+    green "  PASS  ungültiger Slug '$bad' -> Abbruch mit Fehlermeldung"
+    PASS=$((PASS + 1))
+  fi
+done
+
+# h) Owner steht in app.env, BEVOR migriert/gestartet wird -> Reihenfolge
+#    wird in Abschnitt 4 geprüft (order_ok ist dort definiert).
+
+# i) Admin-Init kennt denselben Owner (Flags + Abschlussausgabe).
+OWN_ADM="$TMPDIR_TEST/owner-admin"
+run_owner_install "$TMPDIR_TEST/owner-admin-install.log" "$OWN_ADM"
+if [ -s "$OWN_ADM/etc/mtg-catalogue/master.token" ]; then
+  OW_TOKEN="$(cat "$OWN_ADM/etc/mtg-catalogue/master.token")"
+  MTG_SKIP_ROOT_CHECK=1 bash "$REPO_ROOT/scripts/mtg-admin-init.sh" --sandbox "$OWN_ADM" \
+    --master-token "$OW_TOKEN" --owner-slug beer --owner-display-name Beer \
+    >"$TMPDIR_TEST/owner-admin.log" 2>&1
+  if [ "$?" -eq 0 ]; then
+    green "  PASS  Admin-Init mit --owner-slug exit 0"
+    PASS=$((PASS + 1))
+  else
+    red "  FAIL  Admin-Init mit --owner-slug fehlgeschlagen"
+    sed -n '1,20p' "$TMPDIR_TEST/owner-admin.log" | sed 's/^/        /'
+    FAIL=$((FAIL + 1))
+  fi
+  check_contains "Admin-Init schreibt MTG_OWNER_SLUG=beer" \
+    "$OWN_ADM/etc/mtg-catalogue/app.env" '^MTG_OWNER_SLUG=beer$'
+  check_contains "Admin-Init schreibt MTG_OWNER_DISPLAY_NAME=Beer" \
+    "$OWN_ADM/etc/mtg-catalogue/app.env" '^MTG_OWNER_DISPLAY_NAME=Beer$'
+  check_contains "Admin-Init nennt den Owner in der Ausgabe" \
+    "$TMPDIR_TEST/owner-admin.log" 'Owner.*beer'
+  # Ohne Flags (neuer Token): Werte bleiben, keine doppelten Zeilen.
+  printf 'neuertoken-fuer-den-selbsttest\n' >"$OWN_ADM/etc/mtg-catalogue/master.token"
+  MTG_SKIP_ROOT_CHECK=1 bash "$REPO_ROOT/scripts/mtg-admin-init.sh" --sandbox "$OWN_ADM" \
+    --master-token "neuertoken-fuer-den-selbsttest" >"$TMPDIR_TEST/owner-admin2.log" 2>&1
+  if [ "$?" -eq 0 ] \
+     && [ "$(grep -c '^MTG_OWNER_SLUG=' "$OWN_ADM/etc/mtg-catalogue/app.env")" = "1" ] \
+     && grep -q '^MTG_OWNER_SLUG=beer$' "$OWN_ADM/etc/mtg-catalogue/app.env"; then
+    green "  PASS  Admin-Init ohne Flags erhält Owner, keine Duplikate"
+    PASS=$((PASS + 1))
+  else
+    red "  FAIL  Admin-Init ohne Flags hat den Owner verändert/dupliziert"
+    FAIL=$((FAIL + 1))
+  fi
+  # Ungültiger Slug bricht auch hier ab.
+  printf 'drittertoken-fuer-den-selbsttest\n' >"$OWN_ADM/etc/mtg-catalogue/master.token"
+  if MTG_SKIP_ROOT_CHECK=1 bash "$REPO_ROOT/scripts/mtg-admin-init.sh" --sandbox "$OWN_ADM" \
+       --master-token "drittertoken-fuer-den-selbsttest" --owner-slug "Beer" \
+       >"$TMPDIR_TEST/owner-admin3.log" 2>&1; then
+    red "  FAIL  Admin-Init akzeptiert ungültigen Slug"
+    FAIL=$((FAIL + 1))
+  else
+    green "  PASS  Admin-Init bricht bei ungültigem Slug ab"
+    PASS=$((PASS + 1))
+  fi
+else
+  red "  FAIL  kein Master-Token für den Owner-Admin-Test"
+  FAIL=$((FAIL + 1))
+fi
+
+# j) Config-Beispiel und README dokumentieren die zwei Variablen.
+check_contains "config.env.example: MTG_OWNER_SLUG" \
+  "$REPO_ROOT/config.env.example" '^MTG_OWNER_SLUG='
+check_contains "config.env.example: MTG_OWNER_DISPLAY_NAME" \
+  "$REPO_ROOT/config.env.example" '^MTG_OWNER_DISPLAY_NAME='
+check_contains "config.env.example: Slug-Format dokumentiert" \
+  "$REPO_ROOT/config.env.example" 'a-z0-9_-\]\{1,31\}'
+check_contains "README: MTG_OWNER_SLUG dokumentiert" \
+  "$REPO_ROOT/README.md" 'MTG_OWNER_SLUG'
+check_contains "README: MTG_OWNER_DISPLAY_NAME dokumentiert" \
+  "$REPO_ROOT/README.md" 'MTG_OWNER_DISPLAY_NAME'
+check_contains "README: Owner muss vor dem ersten Start stehen" \
+  "$REPO_ROOT/README.md" 'vor dem ersten Start'
+
+# ---------------------------------------------------------------------------
 hdr "3) Keine fest verdrahteten Secrets im Repo"
 # Suche nach Klartext-Passwörtern/-Tokens in Versionierten Dateien.
 # Erlaubt sind nur Platzhalter (leer, ${...}, $(...)) und Beispieldaten.
@@ -344,6 +516,13 @@ order_ok "$REPO_ROOT/install.sh" \
 order_ok "$REPO_ROOT/install.sh" \
   'Schritt 9: Master-Token' \
   'Schritt 11: Health-Check'
+# Der Owner (Tenant) muss VOR Migration und Dienststart feststehen: die
+# Migration legt den ersten Owner aus MTG_OWNER_SLUG/_DISPLAY_NAME an.
+order_ok "$REPO_ROOT/install.sh" \
+  'resolve_owner' \
+  'write_app_env' \
+  'Schritt 6: Alembic-Migration' \
+  'Schritt 10: Dienste starten'
 # update.sh: Backup -> Migration -> Neustart -> Health-Check -> Rollback
 order_ok "$REPO_ROOT/update.sh" \
   'DB-Backup -> ' \
